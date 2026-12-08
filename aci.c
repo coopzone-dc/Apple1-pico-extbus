@@ -599,12 +599,12 @@ static void list_files(const aci_host_t *h)
         say(h, out);
         files++;
 
-        if (n == 0) { say(h, "  NO RANGES\r"); continue; }
-
         if (map_entry >= 0) {
             snprintf(out, sizeof out, "  ENTRY %04X\r", (unsigned)map_entry);
             say(h, out);
         }
+
+        if (n == 0) { say(h, "  NO RANGES\r"); continue; }
 
         /* the ranges, normalised, four per line, indented */
         for (int i = 0; i < n; i++) {

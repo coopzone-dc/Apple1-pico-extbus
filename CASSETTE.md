@@ -64,6 +64,7 @@ The emulator prints `*` and waits for a command.
 | `0100.01FFW 0300.03FFW` | **Physical Cassette** | Record multiple non-contiguous ranges back-to-back in one pass |
 | `0300.03FFW FILE.DAT` | **SD Card** | Save `$0300–$03FF` to `/apple1/tape/FILE.DAT` + `FILE.MAP` |
 | `0300.03FFW FILE.DAT START 300` | **SD Card** | Save `$0300–$03FF` and record a start address (`START 0300`) in `FILE.MAP`; works with or without `AUTO` |
+| `0300.03FFW FILE.DAT ENTRY 300` | **SD Card** | Save display-only `ENTRY 0300` metadata in `FILE.MAP`; shown by `L`/`DIR`, does not run the program |
 | `E000.EFFFW BASIC.DAT AUTO` | **SD Card (Autoload)** | Save `$E000–$EFFF` to `/apple1/tape/BASIC.DAT` and add `AUTO` to `BASIC.MAP` for automatic boot loading |
 | `0300.03FFR FILE.DAT` | **SD Card** | Load `/apple1/tape/FILE.DAT` into `$0300–$03FF` (prints `JUMP TO 0300 (0300R)` if `FILE.MAP` has a `START` line) |
 | `R [FILE.DAT]` | **SD Card** | Load `/apple1/tape/FILE.DAT` (or `TAPE.DAT`) using `.MAP` ranges (prints the `JUMP TO` line if the `.MAP` has a `START` line) |
@@ -73,13 +74,15 @@ The emulator prints `*` and waits for a command.
 | `?` | Console | Print summary of available commands |
 | *(Blank line / RETURN)* | Console | Exit ACI and return to the Woz Monitor (`\`) |
 
-> **Returning to Woz Monitor:** Range-based `W` and `R` commands (including physical-cassette transfers and SD commands with explicit address ranges) return to the Woz Monitor after finishing. Management commands, `L`, `?`, and `R [FILE.DAT]` stay at the `*` prompt. A blank line always exits the ACI.
+> **Returning to Woz Monitor:** Physical cassette range transfers (`W` or `R` without a filename) return to Woz Monitor after finishing. SD-card operations—including commands with explicit address ranges—and management commands stay at the `*` prompt. A blank line also exits the ACI.
 
 > **SD root folder:** `/apple1` is the default. Choose another folder at build time with `cmake -DAPPLE1_ROOT=myfolder ..` (a plain name, no slashes); all tape and autoloaded images then use `/myfolder/tape/`.
 
 > **Boot Autoloading via `.MAP` Files:** Any image in `/apple1/tape/` whose `.MAP` file contains the `AUTO` directive (either on its own line or after a range, e.g., `E000.EFFF AUTO`) is automatically loaded into RAM at cold boot. Because Integer BASIC on the original Apple-1 was distributed on cassette tape rather than ROM, placing `BASIC.DAT` + `BASIC.MAP` (with `AUTO`) in `/apple1/tape/` allows BASIC—or any other image—to load at power-up while remaining intact across `Ctrl-]` warm resets.
 
 > **Start address (`START`):** A `.MAP` file may also contain `START 0300` (also accepted: `RUN 0300` or `START=0300`, 1–4 hex digits, optional `;` comment). It is independent of `AUTO`: it only tells the emulator what to display. After a load from the SD card (`R`) it prints `JUMP TO 0300 (0300R)` before `OK`, and a boot-time `AUTO` image prints the same line under its `AUTOLOAD:` message; type `0300R` in the Woz Monitor to run it. Save one from the `*` prompt with `0300.03FFW FILE.DAT START 300` (`AUTO` and `START` can be given in either order). Without a `START` line nothing changes, and the physical-cassette (audio) commands never read or write `.MAP` files.
+
+> **Entry metadata (`ENTRY`):** For compatibility with Apple1-pico maps, `ENTRY 0300` (also `ENTRY=0300`) can be saved with `0300.03FFW FILE.DAT ENTRY 300` or added to a `.MAP`. `L`/`DIR` displays it as a reminder. It does not cause a jump hint or execute the program; use `START` for the `JUMP TO` hint. `ENTRY` and `START` can be used together.
 
 > **Important Note on `$0200`:** Do not store test data in `$0200–$027F`. Both the Woz Monitor and the `$C100` ACI ROM use `$0200` as the live keyboard line buffer, overwriting it whenever you type a command. Use `$0300` or `$1000` for user programs and tests.
 
@@ -113,9 +116,9 @@ The emulator prints `*` and waits for a command.
 ### Core Functions in `aci.c`
 
 * **`aci_execute(const aci_host_t *h)`**
-  Reads the user's command line from Apple-1 RAM at `$0200`, tokenizes memory ranges, filename, and the optional `AUTO` and `START addr` keywords, and dispatches either to the physical cassette routines (`nr > 0 && nw == 0`) or the FatFs SD-card routines.
+  Reads the user's command line from Apple-1 RAM at `$0200`, tokenizes memory ranges, filename, and the optional `AUTO`, `START addr`, and `ENTRY addr` keywords, and dispatches either to the physical cassette routines (`nr > 0 && nw == 0`) or the FatFs SD-card routines.
 * **`aci_autoload(const aci_host_t *h)`**
-  Scans `/apple1/tape` at cold boot for any `.MAP` file containing the `AUTO` flag and loads its companion binary image into emulated RAM via `h->write()`.
+  Scans `/apple1/tape` at cold boot for any `.MAP` file containing the `AUTO` flag and loads its companion binary image via `h->write()`. The extbus host callback can also route writes to external memory and, when `AUTO_ROM_OVERWRITE` is enabled, permit boot-time ROM replacement.
 * **`tape_audio_write(const aci_host_t *h, const range_t *rg, unsigned nr)`**
   Initializes `GP0` as a digital output, emits the 10-second 1000 Hz leader and `750 µs` sync bit, streams all specified memory ranges MSB-first via `h->read()`, and appends a trailing stop cycle.
 * **`tape_calibrate_midpoint(void)`**
