@@ -3,14 +3,15 @@
  *
  * Type C100R in the Woz Monitor to get the '*' prompt of the cassette interface:
  *
- *     *100.200W 500.600W FILE.DAT [AUTO] [START 300]
- *                                         write ranges to SD (optional AUTO boot flag, optional start address)
+ *     *100.200W 500.600W FILE.DAT [AUTO] [START addr] [ENTRY addr]
+ *                                         write ranges to SD (AUTO, runnable start address, listing metadata)
  *     *100.200R FILE.DAT                  read the SD file into the range(s)
  *     *100.200W                           write the ranges to physical cassette (GPIO 0)
  *     *100.200R                           read from physical cassette (GPIO 26 / ADC0)
  *     *R [FILE.DAT]                       read from SD, ranges taken from FILE.MAP (or TAPE.MAP)
  *
- * A .MAP file may also hold "START 0300" (or RUN 0300): the address to jump to. It is shown after a load from
+ * A .MAP file may hold "START 0300" (or RUN 0300): the address to jump to. "ENTRY 0300" is display-only
+ * metadata supported for compatibility. START is shown after a load from
  * SD ("JUMP TO 0300 (0300R)") and in the boot-time AUTOLOAD message. It does not need the AUTO flag and has no
  * effect on the cassette (audio) commands.
  *     *L                                  list SD tapes that have a .MAP file (also: DIR)
@@ -57,6 +58,7 @@ static char    mapbuf[512];                        /* .MAP text (we write <= 32*
 static range_t maprg[ACI_MAX_RANGES];              /* ranges parsed by read_map() */
 static bool    map_auto;                           /* true if .MAP contains AUTO flag */
 static int32_t    map_start = -1;                   /* START address read from the .MAP, or -1 if none */
+static int32_t map_entry = -1;                      /* optional ENTRY address shown in listings */
 
 static void say(const aci_host_t *h, const char *s) { while (*s) h->put_char(*s++); }
 
@@ -351,14 +353,26 @@ static bool valid_tape_name(const char *name)
     return true;
 }
 
-/* One line of a .MAP file -> range or AUTO flag.
+/* One line of a .MAP file -> range, AUTO flag, START address, or ENTRY metadata.
  * Accepts "AUTO", "XXXX.YYYY", or "XXXX-YYYY" (any case, 1-4 hex digits,
  * optional trailing "AUTO" on the same line, surrounding blanks, trailing ';' comment),
  * and "START XXXX" / "RUN XXXX" / "START=XXXX" (the address to jump to, no range on that line). */
-static bool parse_map_line(const char *s, const char *e, range_t *r, bool *is_auto, int32_t *start)
+static bool parse_map_line(const char *s, const char *e, range_t *r, bool *is_auto, int32_t *start, int32_t *entry)
 {
     while (s < e && (*s == ' ' || *s == '\t')) s++;
     if (s >= e || *s == ';') return false;
+
+    /* ENTRY is display-only metadata, for compatibility with Apple1-pico maps. */
+    if ((e - s) >= 5 && !strncasecmp(s, "ENTRY", 5)) {
+        const char *p = s + 5;
+        while (p < e && (*p == ' ' || *p == '\t' || *p == '=')) p++;
+        unsigned v = 0, n = 0;
+        int d;
+        while (p < e && (d = hexval(*p)) >= 0) { v = (v << 4) | (unsigned)d; p++; n++; }
+        while (p < e && (*p == ' ' || *p == '\t')) p++;
+        if (n >= 1 && n <= 4 && (p >= e || *p == ';')) *entry = (int32_t)v;
+        return false;
+    }
 
     /* "START hhhh" / "RUN hhhh": where to jump after loading. Never an address range. */
     {
@@ -417,7 +431,7 @@ static bool parse_map_line(const char *s, const char *e, range_t *r, bool *is_au
 }
 
 /* Write the .MAP file for a tape file just saved. Returns an error word or NULL. */
-static const char *write_map(const char *name, const range_t *rg, unsigned nr, bool autoload, int32_t start)
+static const char *write_map(const char *name, const range_t *rg, unsigned nr, bool autoload, int32_t start, int32_t entry)
 {
     unsigned len = 0;
     if (autoload) {
@@ -425,6 +439,9 @@ static const char *write_map(const char *name, const range_t *rg, unsigned nr, b
     }
     if (start >= 0) {
         len += (unsigned)snprintf(mapbuf + len, sizeof mapbuf - len, "START %04X\r\n", (unsigned)start);
+    }
+    if (entry >= 0) {
+        len += (unsigned)snprintf(mapbuf + len, sizeof mapbuf - len, "ENTRY %04X\r\n", (unsigned)entry);
     }
     for (unsigned i = 0; i < nr; i++)
         len += (unsigned)snprintf(mapbuf + len, sizeof mapbuf - len, "%04X.%04X\r\n",
@@ -445,6 +462,7 @@ static int read_map(const char *name)
 {
     map_auto = false;
     map_start = -1;
+    map_entry = -1;
     map_name(name, mapname, sizeof mapname);
     tape_path(mappath, sizeof mappath, mapname);
     if (f_open(&fil, mappath, FA_READ) != FR_OK) return -1;
@@ -465,10 +483,12 @@ static int read_map(const char *name)
     if ((uint8_t)q[0] == 0xEF && (uint8_t)q[1] == 0xBB && (uint8_t)q[2] == 0xBF) q += 3;  /* UTF-8 BOM */
 
     unsigned n = 0;
-    while (*q && n < ACI_MAX_RANGES) {
+    while (*q) {
         const char *e = q;
         while (*e && *e != '\r' && *e != '\n') e++;
-        if (parse_map_line(q, e, &maprg[n], &map_auto, &map_start)) n++;
+        range_t parsed;
+        if (parse_map_line(q, e, &parsed, &map_auto, &map_start, &map_entry) && n < ACI_MAX_RANGES)
+            maprg[n++] = parsed;
         q = e;
         while (*q == '\r' || *q == '\n') q++;
     }
@@ -479,8 +499,8 @@ static int read_map(const char *name)
 
 static void help(const aci_host_t *h)
 {
-    say(h, "100.200W FILE.DAT [AUTO]    WRITE TO SD (OPTIONAL AUTO BOOT)\r"
-           "  ADD START 300 TO SAVE A START ADDRESS\r"
+    say(h, "100.200W FILE.DAT [AUTO] [START addr] [ENTRY addr]\r"
+           "  START=JUMP HINT; ENTRY=DISPLAY ONLY\r"
            "100.200R FILE.DAT           READ FROM SD\r"
            "100.200W                    WRITE TO CASSETTE (GP0)\r"
            "100.200R                    READ FROM CASSETTE (GP26)\r"
@@ -572,13 +592,19 @@ static void list_files(const aci_host_t *h)
         int n = read_map(fno.fname);
         if (n < 0) continue;                                  /* no .MAP: not listed */
 
-        snprintf(out, sizeof out, "%-12s %lu ($%04lX)%s\r", fno.fname,
+        snprintf(out, sizeof out, "%-12s %lu ($%04lX)%s%s\r", fno.fname,
                  (unsigned long)fno.fsize, (unsigned long)fno.fsize,
-                 map_auto ? " [AUTO]" : "");
+                 map_auto ? " [AUTO]" : "",
+                 map_entry >= 0 ? " [ENTRY]" : "");
         say(h, out);
         files++;
 
         if (n == 0) { say(h, "  NO RANGES\r"); continue; }
+
+        if (map_entry >= 0) {
+            snprintf(out, sizeof out, "  ENTRY %04X\r", (unsigned)map_entry);
+            say(h, out);
+        }
 
         /* the ranges, normalised, four per line, indented */
         for (int i = 0; i < n; i++) {
@@ -612,11 +638,11 @@ bool aci_execute(const aci_host_t *h)
     }
     line[len] = '\0';
 
-    /* Tokenise on spaces: range tokens, plus up to four plain words (FILE [AUTO] [START addr]). */
+    /* Tokenise on spaces: ranges, plus FILE and up to five optional command words. */
     range_t rg[ACI_MAX_RANGES];
     unsigned nr = 0, nw = 0;
     char op = 0;
-    const char *words[4];
+    const char *words[6];
     bool any = false;
 
     char *p = line;
@@ -635,7 +661,7 @@ bool aci_execute(const aci_host_t *h)
             rg[nr++] = r;
             op = o;
         } else {
-            if (nw == 4u) { fail(h, "SYNTAX"); return false; }   /* up to 4 words: FILE [AUTO] [START addr], or R [FILE] */
+            if (nw == 6u) { fail(h, "SYNTAX"); return false; }   /* FILE [AUTO] [START addr] [ENTRY addr], or R [FILE] */
             words[nw++] = tok;
         }
     }
@@ -655,6 +681,7 @@ bool aci_execute(const aci_host_t *h)
     bool from_map = false;
     bool autoload = false;
     int32_t start = -1;                                /* start address given with a W ... START addr command */
+    int32_t entry = -1;                                /* display-only ENTRY metadata (Apple1-pico compatible) */
     int32_t jump  = -1;                                /* start address to announce after a successful SD read */
     if (nr == 0) {
         if (nw == 1 && !strcmp(words[0], "?")) { help(h); return false; }
@@ -694,6 +721,9 @@ bool aci_execute(const aci_host_t *h)
                        (!strcasecmp(words[i], "START") || !strcasecmp(words[i], "RUN")) &&
                        parse_addr(words[i + 1], &start)) {
                 i++;                                   /* skip the address word */
+            } else if (op == 'W' && entry < 0 && !strcasecmp(words[i], "ENTRY") &&
+                       i + 1 < nw && parse_addr(words[i + 1], &entry)) {
+                i++;                                   /* skip the address word */
             } else {
                 fail(h, "SYNTAX");
                 return false;
@@ -701,7 +731,8 @@ bool aci_execute(const aci_host_t *h)
         }
     }
 
-    bool leave_aci = nr > 0 && !from_map;
+    /* SD operations remain at the ACI prompt; only physical no-filename transfers leave it. */
+    bool leave_aci = false;
     if (!valid_tape_name(name)) { fail(h, "NAME"); return leave_aci; }
 
     const char *err = NULL;
@@ -753,7 +784,7 @@ bool aci_execute(const aci_host_t *h)
             }
             if (f_close(&fil) != FR_OK && !err) err = "CLOSE";
             if (op == 'R' && !err && !from_map && read_map(name) >= 0) jump = map_start;   /* explicit ranges: still announce the .MAP's START */
-            if (op == 'W' && !err) err = write_map(name, rg, nr, autoload, start); /* record ranges, AUTO flag, START */
+            if (op == 'W' && !err) err = write_map(name, rg, nr, autoload, start, entry); /* ranges and metadata */
         }
     }
     f_mount(NULL, "0:", 0);                            /* unmount: card can be swapped */
